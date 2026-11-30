@@ -10,10 +10,7 @@ Mesma lógica de analise_task2.ipynb:
     event_name_1/2 e event_type_1/2; os três preços semanais padronizados com
     média/desvio do treino (na validação interna, do treino interno);
   - estratégia recursiva: a previsão de t+1 volta como lag; o y da validação nunca entra;
-  - hiperparâmetros do linear: modelo (OLS, Lasso ou Ridge, com lags padronizados no treino) e alpha
-    por MAE médio em 3 origens internas (2016-01-03, 2016-01-31 e 2016-02-28), cada uma prevendo
-    os 28 dias seguintes, sempre dentro do treino;
-  - hiperparâmetros da árvore e da rede: escolha entre RandomForest / GradientBoosting /
+  - hiperparâmetros: modelo linear (OLS, Lasso ou Ridge, com lags padronizados no treino) e alpha, escolha entre RandomForest / GradientBoosting /
     HistGradientBoosting e grade de redes neurais (MLP / RNN / LSTM) por MAE numa
     validação interna com origem 2016-02-28 (prevê 2016-02-29..2016-03-27, dentro
     do treino). Os 28 dias de validação só publicam.
@@ -44,11 +41,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from ts_utils import RAIZ, SERIES, calcular_metricas, carregar_dados  # noqa: E402
 
 ORIGEM = pd.Timestamp("2016-03-27")
-ORIGEM_INTERNA = pd.Timestamp("2016-02-28")
-# Validação interna do linear: origens deslizantes (janelas de 28 dias, sem sobreposição), todas dentro do treino.
-# A de 2015-12-06 ficou de fora porque sua janela contém o Natal (2015-12-25, vendas zero nas três séries).
-ORIGENS_INTERNAS = [pd.Timestamp("2016-01-03"), pd.Timestamp("2016-01-31"), ORIGEM_INTERNA]
-H = 28
+ORIGENS_INTERNAS = [
+    pd.Timestamp("2016-01-03"),
+    pd.Timestamp("2016-01-31"),
+    pd.Timestamp("2016-02-28"),
+]
+ORIGEM_INTERNA = ORIGENS_INTERNAS[-1]
 LAGS = [1, 7, 14, 28]
 ALPHAS_LASSO = [0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000]
 ALPHAS_RIDGE = [0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000]
@@ -63,9 +61,10 @@ CANDIDATOS_ARVORE = {
     ),
 }
 
-GRID_HIDDEN_SIZE = [16, 32, 64]
+SEQ_LEN = 7
+GRID_HIDDEN_SIZE = [16, 32]
 GRID_NUM_LAYERS = [1, 2]
-GRID_LR = [0.001, 0.005, 0.01]
+GRID_LR = [0.001, 0.005]
 GRID_WEIGHT_DECAY = [0, 1e-4]
 DROPOUT_RATE = 0.2
 
@@ -168,21 +167,34 @@ def torch_pandas_decorator(funcao):
 
 
 class TorchAdapter:
-    def __init__(self, model: nn.Module, criterion: nn.Module, optimizer: torch.optim.Optimizer) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        criterion: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        seq_len: int = SEQ_LEN,
+    ) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model = model.to(self.device)
         self.criterion = criterion
         self.optimizer = optimizer
+        self.seq_len = seq_len
+        self.is_rnn = hasattr(self.model, "rnn") or hasattr(self.model, "lstm")
         self.feature_names_in_: list = None
         self.x_mean = None
         self.x_std = None
         self.y_mean = None
         self.y_std = None
+        self.raw_x_tail = None
 
     @torch_pandas_decorator
     def fit(self, X: torch.Tensor, y: torch.Tensor, epochs: int = 150, batch_size: int = 64) -> "TorchAdapter":
         X = X.to(self.device)
         y = y.to(self.device)
+
+        # Guarda as últimas (seq_len - 1) linhas brutas até a origem para iniciar a janela sequencial sem vazamento
+        if self.is_rnn and self.seq_len > 1:
+            self.raw_x_tail = X[-(self.seq_len - 1) :].detach().cpu().numpy().copy()
 
         self.x_mean = torch.zeros((1, X.shape[1]), dtype=torch.float32, device=self.device)
         self.x_std = torch.ones((1, X.shape[1]), dtype=torch.float32, device=self.device)
@@ -199,9 +211,10 @@ class TorchAdapter:
         self.y_std[self.y_std == 0] = 1.0
         y = (y - self.y_mean) / self.y_std
 
-        is_rnn = hasattr(self.model, "rnn") or hasattr(self.model, "lstm")
-        if is_rnn and X.dim() == 2:
-            X = X.unsqueeze(1)
+        # Monta janelas temporais reais (batch, seq_len, n_features) para RNN/LSTM; MLP permanece 2D
+        if self.is_rnn and X.dim() == 2:
+            X = X.unfold(dimension=0, size=self.seq_len, step=1).permute(0, 2, 1)
+            y = y[self.seq_len - 1 :]
 
         dataset = TensorDataset(X, y)
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
@@ -219,17 +232,25 @@ class TorchAdapter:
     @torch_pandas_decorator
     def predict(self, X: torch.Tensor) -> torch.Tensor:
         X = X.to(self.device)
-        X = (X - self.x_mean) / self.x_std
-        is_rnn = hasattr(self.model, "rnn") or hasattr(self.model, "lstm")
-        if is_rnn and X.dim() == 2:
-            X = X.unsqueeze(1)
+        x_mean = self.x_mean.to(self.device)
+        x_std = self.x_std.to(self.device)
+        y_mean = self.y_mean.to(self.device)
+        y_std = self.y_std.to(self.device)
+
+        X = (X - x_mean) / x_std
+        if self.is_rnn and X.dim() == 2:
+            if X.shape[0] == self.seq_len:
+                X = X.unsqueeze(0)
+            else:
+                X = X.unfold(dimension=0, size=self.seq_len, step=1).permute(0, 2, 1)
+
         self.model.eval()
         with torch.no_grad():
             previsao_normalizada = self.model(X)
-        return (previsao_normalizada * self.y_std) + self.y_mean
+        return (previsao_normalizada * y_std) + y_mean
 
 
-def criar_adaptador(input_size, classe_rede, is_recorrente, h, l, taxa_lr, wd, crit):
+def criar_adaptador(input_size, classe_rede, is_recorrente, h, l, taxa_lr, wd, crit, seq_len=SEQ_LEN):
     set_seeds(42)
     if is_recorrente:
         modelo = classe_rede(
@@ -241,21 +262,53 @@ def criar_adaptador(input_size, classe_rede, is_recorrente, h, l, taxa_lr, wd, c
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     modelo = modelo.to(device)
     otimizador = torch.optim.Adam(modelo.parameters(), lr=taxa_lr, weight_decay=wd)
-    return TorchAdapter(modelo, crit, otimizador)
+    return TorchAdapter(modelo, crit, otimizador, seq_len=seq_len)
 
 
 def montar_candidatos_rede(input_size):
-    return {
-        "RNN_h32_l2_lr0.005_wd0_L1": lambda: criar_adaptador(
-            input_size, RNN, True, h=32, l=2, taxa_lr=0.005, wd=0, crit=nn.L1Loss()
-        ),
-        "LSTM_h16_l2_lr0.01_wd0_MSE": lambda: criar_adaptador(
-            input_size, LSTM, True, h=16, l=2, taxa_lr=0.01, wd=0, crit=nn.MSELoss()
-        ),
-        "RNN_h16_l2_lr0.01_wd0_L1": lambda: criar_adaptador(
-            input_size, RNN, True, h=16, l=2, taxa_lr=0.01, wd=0, crit=nn.L1Loss()
-        ),
-    }
+    criterions = [("L1", nn.L1Loss()), ("MSE", nn.MSELoss())]
+    wd = 1e-4
+    candidatos = {}
+
+    for h, taxa_lr, (nome_c, crit) in product(GRID_HIDDEN_SIZE, GRID_LR, criterions):
+        nome = f"MLP_h{h}_lr{taxa_lr}_wd{wd}_{nome_c}"
+        candidatos[nome] = lambda h=h, taxa_lr=taxa_lr, crit=crit: criar_adaptador(
+            input_size, MLP, False, h, 1, taxa_lr, wd, crit
+        )
+
+    for nome_arq, classe_arq in [("RNN", RNN), ("LSTM", LSTM)]:
+        for h, l, taxa_lr, (nome_c, crit) in product(GRID_HIDDEN_SIZE, GRID_NUM_LAYERS, GRID_LR, criterions):
+            nome = f"{nome_arq}_h{h}_l{l}_lr{taxa_lr}_wd{wd}_{nome_c}"
+            candidatos[nome] = lambda c=classe_arq, h=h, l=l, taxa_lr=taxa_lr, crit=crit: criar_adaptador(
+                input_size, c, True, h, l, taxa_lr, wd, crit
+            )
+
+    return candidatos
+
+def escolher_rede(treino, cov, serie, candidatos_rede, origens=ORIGENS_INTERNAS, epochs=120):
+    """Avalia cada arquitetura da grade nas múltiplas origens internas (sem vazamento) pelo MAE médio."""
+    folds = []
+    for o in origens:
+        cov_o, _ = padronizar_precos(cov, o)
+        hist_o = treino[treino["date"] <= o]
+        alvo_o = treino[(treino["date"] > o) & (treino["date"] <= o + pd.Timedelta(days=28))]
+        cov_o_fut = cov_o[cov_o["date"].isin(alvo_o["date"])].sort_values("date")
+        X_o, y_o = montar_treino(hist_o, cov_o, serie)
+        folds.append((X_o, y_o, hist_o[serie].to_numpy(), alvo_o[serie].to_numpy(), cov_o_fut))
+
+    erros_medios = {}
+    erros_detalhe = {}
+    for nome, ctor in candidatos_rede.items():
+        maes_o = []
+        for X_o, y_o, h_o, y_alvo_o, cov_o_fut in folds:
+            m = ctor().fit(X_o, y_o, epochs=epochs)
+            yhat = prever_recursivo(m, h_o, cov_o_fut)
+            maes_o.append(mean_absolute_error(y_alvo_o, yhat))
+        erros_medios[nome] = float(np.mean(maes_o))
+        erros_detalhe[nome] = maes_o
+
+    vencedor = min(erros_medios, key=erros_medios.get)
+    return vencedor, erros_medios, erros_detalhe
 
 
 def montar_linear(estimador):
@@ -299,17 +352,34 @@ def montar_treino(df_y, cov, serie):
     return d.drop(columns=COLS_NAO_FEATURE, errors="ignore"), d[serie]
 
 
-def prever_recursivo(modelo, y_hist, cov_fut):
+def prever_recursivo(modelo, y_hist, cov_fut, X_hist=None):
     """A previsão de t+1 entra como lag nas seguintes; só o histórico do treino é real."""
     feats = list(modelo.feature_names_in_)
     base = cov_fut.reset_index(drop=True).reindex(columns=feats, fill_value=0).astype(float)
     ys = list(map(float, y_hist))
     preds = []
+
+    is_seq_torch = getattr(modelo, "is_rnn", False) and getattr(modelo, "seq_len", 1) > 1
+    if is_seq_torch:
+        seq_len = modelo.seq_len
+        if X_hist is not None:
+            hist_tail = X_hist[feats].iloc[-(seq_len - 1) :].to_numpy(dtype=float)
+        else:
+            hist_tail = np.asarray(modelo.raw_x_tail, dtype=float)
+
     for i in range(len(base)):
         linha = base.iloc[[i]].copy()
         for lag in LAGS:
             linha[f"lag_{lag}"] = ys[-lag]
-        p = float(modelo.predict(linha[feats])[0])
+
+        if is_seq_torch:
+            janela_np = np.vstack([hist_tail, linha[feats].to_numpy(dtype=float)])
+            janela_df = pd.DataFrame(janela_np, columns=feats)
+            p = float(modelo.predict(janela_df)[0])
+            hist_tail = janela_np[1:]
+        else:
+            p = float(modelo.predict(linha[feats])[0])
+
         preds.append(p)
         ys.append(p)
     return np.array(preds)
@@ -330,61 +400,28 @@ def ajustar_linear(tipo, alpha, X, y):
     return montar_linear(_estimador_linear(tipo, alpha)).fit(X, y)
 
 
-def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
-    """Valida OLS, Lasso e Ridge (grades ALPHAS_*) em várias origens internas, com previsão recursiva.
+def escolher_linear(X_int, y_int, h_int, y_alvo, cov_int_fut):
+    """Valida OLS, Lasso e Ridge (grades ALPHAS_*) na validação interna recursiva.
 
-    Em cada origem o ajuste usa só o y até ela, e os preços são padronizados só com as datas até ela.
-    O critério é o MAE médio entre as origens. Devolve um dicionário com o vencedor (tipo, alpha, mae e
-    desvio entre as origens) e os MAE médios de cada candidato (mae_ols, erros_lasso, erros_ridge).
+    Devolve (tipo, alpha, mae do vencedor, grades de MAE por alpha de Lasso e de Ridge, MAE do OLS).
     """
-    candidatos = [("OLS", None)] + [("Lasso", a) for a in ALPHAS_LASSO] + [("Ridge", a) for a in ALPHAS_RIDGE]
-    por_origem = {c: [] for c in candidatos}
-    for o in origens:
-        cov_o, _ = padronizar_precos(cov, o)
-        hist = treino[treino["date"] <= o]
-        alvo = treino[(treino["date"] > o) & (treino["date"] <= o + pd.Timedelta(days=H))]
-        fut = cov_o[cov_o["date"].isin(alvo["date"])].sort_values("date")
-        X, y = montar_treino(hist, cov_o, serie)
-        h_hist = hist.sort_values("date")[serie].to_numpy()
-        y_alvo = alvo.sort_values("date")[serie].to_numpy()
-        for tipo, alpha in candidatos:
-            modelo = ajustar_linear(tipo, alpha, X, y)
-            por_origem[(tipo, alpha)].append(mean_absolute_error(y_alvo, prever_recursivo(modelo, h_hist, fut)))
-    media = {c: float(np.mean(v)) for c, v in por_origem.items()}
-    tipo, alpha = min(media, key=media.get)
-    return {
-        "tipo": tipo,
-        "alpha": alpha,
-        "mae": media[(tipo, alpha)],
-        "desvio": float(np.std(por_origem[(tipo, alpha)], ddof=1)),
-        "mae_ols": media[("OLS", None)],
-        "erros_lasso": {a: media[("Lasso", a)] for a in ALPHAS_LASSO},
-        "erros_ridge": {a: media[("Ridge", a)] for a in ALPHAS_RIDGE},
+    def mae_de(tipo, alpha):
+        modelo = ajustar_linear(tipo, alpha, X_int, y_int)
+        return mean_absolute_error(y_alvo, prever_recursivo(modelo, h_int, cov_int_fut))
+
+    mae_ols = mae_de("OLS", None)
+    erros_lasso = {a: mae_de("Lasso", a) for a in ALPHAS_LASSO}
+    erros_ridge = {a: mae_de("Ridge", a) for a in ALPHAS_RIDGE}
+    alpha_lasso = min(erros_lasso, key=erros_lasso.get)
+    alpha_ridge = min(erros_ridge, key=erros_ridge.get)
+    candidatos = {
+        "OLS": (mae_ols, None),
+        "Lasso": (erros_lasso[alpha_lasso], alpha_lasso),
+        "Ridge": (erros_ridge[alpha_ridge], alpha_ridge),
     }
-
-
-def diagnostico_recursao(tipo, alpha, treino, cov, serie, origens=ORIGENS_INTERNAS):
-    """Mede o custo de ajustar com lags reais e prever com lags previstos (nas origens internas).
-
-    Para cada origem, ajusta o modelo escolhido só com o y até ela e compara, na janela de 28 dias seguinte,
-    o MAE de um passo à frente (lags reais, como no ajuste) com o MAE recursivo (lags previstos).
-    Devolve (MAE de um passo, MAE recursivo), médias entre as origens.
-    """
-    um_passo, recursivo = [], []
-    for o in origens:
-        cov_o, _ = padronizar_precos(cov, o)
-        fim = o + pd.Timedelta(days=H)
-        hist = treino[treino["date"] <= o]
-        janela = treino[(treino["date"] > o) & (treino["date"] <= fim)].sort_values("date")
-        X, y = montar_treino(hist, cov_o, serie)
-        modelo = ajustar_linear(tipo, alpha, X, y)
-        fut = cov_o[cov_o["date"].isin(janela["date"])].sort_values("date")
-        recursivo.append(mean_absolute_error(janela[serie], prever_recursivo(modelo, hist.sort_values("date")[serie].to_numpy(), fut)))
-        Xj, yj = montar_treino(treino[treino["date"] <= fim], cov_o, serie)
-        n = len(janela)
-        feats = list(modelo.feature_names_in_)
-        um_passo.append(mean_absolute_error(yj.iloc[-n:], modelo.predict(Xj.iloc[-n:][feats])))
-    return float(np.mean(um_passo)), float(np.mean(recursivo))
+    tipo = min(candidatos, key=lambda k: candidatos[k][0])
+    mae, alpha = candidatos[tipo]
+    return tipo, alpha, mae, erros_lasso, erros_ridge, mae_ols
 
 
 def main():
@@ -413,8 +450,7 @@ def main():
         h_int = hist_int[s].to_numpy()
 
         # --- Validação Interna: OLS, Lasso e Ridge ---
-        esc_linear = escolher_linear(treino, cov, s)
-        tipo_linear, alpha_linear, mae_linear = esc_linear["tipo"], esc_linear["alpha"], esc_linear["mae"]
+        tipo_linear, alpha_linear, mae_linear, *_ = escolher_linear(X_int, y_int, h_int, y_alvo, cov_int_fut)
 
         # --- Validação Interna: Árvore e Rede ---
         mae_arv = {
@@ -423,26 +459,22 @@ def main():
         }
         arvore = min(mae_arv, key=mae_arv.get)
 
-        mae_rede = {
-            n: mean_absolute_error(y_alvo, prever_recursivo(c().fit(X_int, y_int), h_int, cov_int_fut))
-            for n, c in candidatos_rede.items()
-        }
-        rede = min(mae_rede, key=mae_rede.get)
+        rede, erros_rede, _ = escolher_rede(treino, cov, s, candidatos_rede)
+        mae_rede_vencedor = erros_rede[rede]
 
         escolhas.append({
             "series": s,
             "tipo_linear": tipo_linear,
             "alpha_linear": alpha_linear,
             "mae_int_linear": mae_linear,
-            "desvio_int_linear": esc_linear["desvio"],
             "arvore": arvore,
             "rede": rede,
-            "mae_int_rede": mae_rede[rede],
+            "mae_int_rede": mae_rede_vencedor,
             **{f"mae_int_{n}": v for n, v in mae_arv.items()},
         })
         print(
             f"{s}: linear={tipo_linear} (a={alpha_linear}) | árvore={arvore} | rede={rede}\n"
-            f"   MAE int: linear={round(mae_linear,1)} (±{round(esc_linear['desvio'],1)} entre {len(ORIGENS_INTERNAS)} origens) | rede={round(mae_rede[rede], 1)} | "
+            f"   MAE int: linear={round(mae_linear,1)} | rede={round(mae_rede_vencedor, 1)} | "
             f"árvores={ {n: round(v, 1) for n, v in mae_arv.items()} }"
         )
 
