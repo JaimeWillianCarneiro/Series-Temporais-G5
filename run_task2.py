@@ -21,10 +21,12 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 
 import sys
+import time
 from itertools import product, combinations
 from pathlib import Path
 
 import joblib
+from joblib import Parallel, delayed
 import numpy as np
 import pandas as pd
 import torch
@@ -35,8 +37,11 @@ from sklearn.linear_model import LinearRegression, Lasso, Ridge
 from sklearn.metrics import mean_absolute_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, TensorDataset
 from sklearn.dummy import DummyRegressor
+from sklearn.exceptions import ConvergenceWarning
+import warnings
+
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from ts_utils import RAIZ, SERIES, calcular_metricas, carregar_dados  # noqa: E402
 
@@ -52,6 +57,9 @@ ORIGEM_INTERNA = ORIGENS_INTERNAS[-1]
 LAGS = [1, 7, 14, 28]
 ALPHAS_LASSO = [0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000]
 ALPHAS_RIDGE = [0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000]
+# Era 100000: com alpha pequeno o Lasso não converge e ia até o limite em cada um dos 672 ajustes
+# (8 alphas x 3 origens x 28 horizontes). Os avisos de não convergência são silenciados abaixo.
+LASSO_MAX_ITER = 10000
 COLS_NAO_FEATURE = ["store_total", "FOODS", "HOBBIES", "date", "preco_store_total", "preco_FOODS", "preco_HOBBIES"]
 CANDIDATOS_ARVORE = {
     "RandomForest": lambda: RandomForestRegressor(n_estimators=300, max_depth=8, random_state=42, n_jobs=1),
@@ -74,6 +82,18 @@ MEDIAS_LAGS = [7, 28]
 COLS_LAGS = [f"lag_{l}" for l in LAGS]
 COLS_MEDIAS = [f"media_lag_{w}" for w in MEDIAS_LAGS]
 COLS_LAGS_MEDIAS = COLS_LAGS + COLS_MEDIAS
+
+# processos usados na grade de redes (cada candidato é independente); sobrescreva com N_JOBS=...
+N_JOBS = int(os.environ.get("N_JOBS", max(1, (os.cpu_count() or 2) - 1)))
+
+_T0 = time.perf_counter()
+
+
+def log(msg, nivel=0):
+    """Print com tempo decorrido desde o início do script ([mm:ss]) e indentação por nível."""
+    t = int(time.perf_counter() - _T0)
+    print(f"[{t // 60:02d}:{t % 60:02d}] {'    ' * nivel}{msg}", flush=True)
+
 
 def set_seeds(seed=42):
     np.random.seed(seed)
@@ -222,12 +242,17 @@ class TorchAdapter:
             X = X.unfold(dimension=0, size=self.seq_len, step=1).permute(0, 2, 1)
             y = y[self.seq_len - 1 :]
 
-        dataset = TensorDataset(X, y)
-        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-
+        # Lotes por fatiamento direto: mesmos lotes do DataLoader(shuffle=False), sem o custo de
+        # indexar amostra a amostra e reempilhar a cada passo
+        n = X.shape[0]
         self.model.train()
         for _ in range(epochs):
-            for bx, by in loader:
+            # o DataLoader sorteia uma semente a cada época (mesmo com shuffle=False); repetir o sorteio
+            # mantém o mesmo estado do gerador para o dropout, e os resultados ficam idênticos à versão anterior
+            torch.empty((), dtype=torch.int64).random_()
+            for ini in range(0, n, batch_size):
+                bx = X[ini : ini + batch_size]
+                by = y[ini : ini + batch_size]
                 output = self.model(bx)
                 loss = self.criterion(output, by)
                 self.optimizer.zero_grad()
@@ -291,8 +316,22 @@ def montar_candidatos_rede(input_size):
 
     return candidatos
 
+def _avaliar_rede(nome, ctor, folds, epochs):
+    """Treina um candidato em cada origem interna e devolve os MAEs (roda num processo separado)."""
+    t0 = time.perf_counter()
+    maes = []
+    for X_o, y_o, h_o, y_alvo_o, cov_o_fut in folds:
+        m = ctor().fit(X_o, y_o, epochs=epochs)
+        maes.append(mean_absolute_error(y_alvo_o, prever_recursivo(m, h_o, cov_o_fut)))
+    return nome, maes, time.perf_counter() - t0
+
+
 def escolher_rede(treino, cov, serie, candidatos_rede, origens=ORIGENS_INTERNAS, epochs=120):
-    """Avalia cada arquitetura da grade nas múltiplas origens internas (sem vazamento) pelo MAE médio."""
+    """Avalia cada arquitetura da grade nas múltiplas origens internas (sem vazamento) pelo MAE médio.
+
+    Os candidatos rodam em paralelo (N_JOBS processos); cada um fixa a própria semente em
+    criar_adaptador, então o resultado é o mesmo da execução sequencial.
+    """
     folds = []
     for o in origens:
         cov_o, _ = padronizar_precos(cov, o)
@@ -302,18 +341,24 @@ def escolher_rede(treino, cov, serie, candidatos_rede, origens=ORIGENS_INTERNAS,
         X_o, y_o = montar_treino(hist_o, cov_o, serie)
         folds.append((X_o, y_o, hist_o[serie].to_numpy(), alvo_o[serie].to_numpy(), cov_o_fut))
 
+    total = len(candidatos_rede)
+    log(
+        f"Rede: grade de {total} arquiteturas x {len(folds)} origens x {epochs} épocas "
+        f"({N_JOBS} processos em paralelo)",
+        2,
+    )
     erros_medios = {}
     erros_detalhe = {}
-    for nome, ctor in candidatos_rede.items():
-        maes_o = []
-        for X_o, y_o, h_o, y_alvo_o, cov_o_fut in folds:
-            m = ctor().fit(X_o, y_o, epochs=epochs)
-            yhat = prever_recursivo(m, h_o, cov_o_fut)
-            maes_o.append(mean_absolute_error(y_alvo_o, yhat))
+    resultados = Parallel(n_jobs=N_JOBS, return_as="generator")(
+        delayed(_avaliar_rede)(nome, ctor, folds, epochs) for nome, ctor in candidatos_rede.items()
+    )
+    for k, (nome, maes_o, dt) in enumerate(resultados, 1):
         erros_medios[nome] = float(np.mean(maes_o))
         erros_detalhe[nome] = maes_o
+        log(f"[{k:2d}/{total}] {nome:<34} MAE médio={erros_medios[nome]:>10,.1f}  ({dt:.0f}s)", 3)
 
     vencedor = min(erros_medios, key=erros_medios.get)
+    log(f"Rede vencedora: {vencedor} (MAE médio={erros_medios[vencedor]:,.1f})", 2)
     return vencedor, erros_medios, erros_detalhe
 
 
@@ -397,29 +442,11 @@ def prever_recursivo(modelo, y_hist, cov_fut, X_hist=None):
     return np.array(preds)
 
 
-def prever_direto(modelos_por_h, y_hist, cov_fut):
-    """Previsão direta: usa o modelo específico de cada horizonte h (1..28) sem realimentar erros."""
-    ys = list(map(float, y_hist))
-    cov_reset = cov_fut.reset_index(drop=True)
-    preds = []
-    for idx, modelo in enumerate(modelos_por_h):
-        h = idx + 1
-        feats = list(modelo.feature_names_in_)
-        linha = cov_reset.iloc[[idx]].reindex(columns=feats, fill_value=0).astype(float).copy()
-        for lag in LAGS:
-            if lag >= h and f"lag_{lag}" in feats:
-                linha[f"lag_{lag}"] = ys[h - 1 - lag]
-        for w in MEDIAS_LAGS:
-            if f"media_lag_{w}" in feats:
-                linha[f"media_lag_{w}"] = np.mean(ys[-w:])
-        preds.append(float(modelo.predict(linha[feats])[0]))
-    return np.array(preds)
-
 def _estimador_linear(tipo, alpha):
     if tipo == "OLS":
         return LinearRegression()
     if tipo == "Lasso":
-        return Lasso(alpha=alpha, max_iter=100000)
+        return Lasso(alpha=alpha, max_iter=LASSO_MAX_ITER)
     if tipo == "Ridge":
         return Ridge(alpha=alpha)
     raise ValueError(tipo)
@@ -489,6 +516,7 @@ def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
         folds.append((hist, cov_o, X_rec, y_rec, hist[serie].to_numpy(), alvo[serie].to_numpy(), fut))
 
     # 1. Comparação Direta vs. Recursiva (OLS no conjunto completo)
+    log(f"Linear 1/3: OLS recursivo vs. direto (28 modelos) em {len(folds)} origens internas", 2)
     maes_rec_ols, maes_dir_ols = [], []
     for hist, cov_o, X_rec, y_rec, h_vals, y_alvo, fut in folds:
         m_rec = ajustar_linear("OLS", None, X_rec, y_rec, estrategia="recursiva")
@@ -500,6 +528,10 @@ def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
     mae_ols_rec = float(np.mean(maes_rec_ols))
     mae_ols_dir = float(np.mean(maes_dir_ols))
     estrategia_vencedora = "direta" if mae_ols_dir < mae_ols_rec else "recursiva"
+    log(
+        f"MAE recursiva={mae_ols_rec:,.1f} | direta={mae_ols_dir:,.1f} -> estratégia: {estrategia_vencedora}",
+        3,
+    )
 
     def avaliar_candidato(tipo, alpha, cols, est=estrategia_vencedora):
         maes = []
@@ -513,19 +545,35 @@ def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
 
     # 2. Best Subset nos conjuntos pequenos (so_lags e lags_medias)
     subsets_lags = [list(c) for k in range(1, len(COLS_LAGS) + 1) for c in combinations(COLS_LAGS, k)]
-    best_so_lags = min(((*avaliar_candidato("OLS", None, sub), sub) for sub in subsets_lags), key=lambda x: x[0])
-
     subsets_lm = [list(c) for k in range(1, len(COLS_LAGS_MEDIAS) + 1) for c in combinations(COLS_LAGS_MEDIAS, k)]
+    log(
+        f"Linear 2/3: best subset OLS ({estrategia_vencedora}) — {len(subsets_lags)} subconjuntos de lags "
+        f"+ {len(subsets_lm)} de lags/médias",
+        2,
+    )
+    best_so_lags = min(((*avaliar_candidato("OLS", None, sub), sub) for sub in subsets_lags), key=lambda x: x[0])
+    log(f"so_lags     melhor={best_so_lags[2]}  MAE={best_so_lags[0]:,.1f}", 3)
     best_lags_medias = min(((*avaliar_candidato("OLS", None, sub), sub) for sub in subsets_lm), key=lambda x: x[0])
+    log(f"lags_medias melhor={best_lags_medias[2]}  MAE={best_lags_medias[0]:,.1f}", 3)
 
     # 3. Conjunto completo: OLS vs. Lasso vs. Ridge
     cols_full = list(folds[0][2].columns)
+    log(
+        f"Linear 3/3: conjunto completo ({len(cols_full)} colunas) — OLS + {len(ALPHAS_LASSO)} alphas Lasso "
+        f"+ {len(ALPHAS_RIDGE)} alphas Ridge",
+        2,
+    )
     mae_full_ols, std_full_ols = avaliar_candidato("OLS", None, cols_full)
     erros_lasso = {a: avaliar_candidato("Lasso", a, cols_full) for a in ALPHAS_LASSO}
     erros_ridge = {a: avaliar_candidato("Ridge", a, cols_full) for a in ALPHAS_RIDGE}
 
     best_a_lasso = min(erros_lasso, key=lambda a: erros_lasso[a][0])
     best_a_ridge = min(erros_ridge, key=lambda a: erros_ridge[a][0])
+    log(
+        f"OLS MAE={mae_full_ols:,.1f} | Lasso(a={best_a_lasso}) MAE={erros_lasso[best_a_lasso][0]:,.1f} | "
+        f"Ridge(a={best_a_ridge}) MAE={erros_ridge[best_a_ridge][0]:,.1f}",
+        3,
+    )
 
     opcoes = [
         ("OLS", None, "so_lags", best_so_lags[2], best_so_lags[0], best_so_lags[1]),
@@ -535,6 +583,7 @@ def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
         ("Ridge", best_a_ridge, "completo", cols_full, *erros_ridge[best_a_ridge]),
     ]
     tipo, alpha, conj_vencedor, cols_vencedoras, mae_vencedor, desvio_vencedor = min(opcoes, key=lambda x: x[4])
+    log(f"Linear vencedor: {tipo} (a={alpha}), conjunto={conj_vencedor}, MAE={mae_vencedor:,.1f}", 2)
 
     return {
         "estrategia": estrategia_vencedora,
@@ -557,6 +606,7 @@ def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
 
 
 def main():
+    log("Carregando dados (treino, validação e covariáveis)")
     treino, val = carregar_dados()
     treino = treino.sort_values("date").reset_index(drop=True)
     assert treino["date"].max() == ORIGEM and len(val) == 28
@@ -575,23 +625,38 @@ def main():
     X_exemplo, _ = montar_treino(hist_int, cov_int, SERIES[0])
     candidatos_rede = montar_candidatos_rede(X_exemplo.shape[1])
 
+    log(
+        f"Treino até {ORIGEM.date()} ({len(treino)} dias) | validação: {len(val)} dias | "
+        f"{X_exemplo.shape[1]} features | {len(candidatos_rede)} redes candidatas"
+    )
+
     escolhas, linhas = [], []
-    for s in SERIES:
+    for i_s, s in enumerate(SERIES, 1):
+        t_serie = time.perf_counter()
+        log("=" * 70)
+        log(f"Série {i_s}/{len(SERIES)}: {s}")
         X_int, y_int = montar_treino(hist_int, cov_int, s)
         y_alvo = alvo_int[s].to_numpy()
         h_int = hist_int[s].to_numpy()
 
         # --- Validação Interna: Linear (direta vs recursiva, colunas, OLS/Lasso/Ridge) ---
+        log("[1/5] Validação interna — modelo linear", 1)
         esc_linear = escolher_linear(treino, cov, s)
         tipo_linear, alpha_linear, mae_linear = esc_linear["tipo"], esc_linear["alpha"], esc_linear["mae"]
         est_linear, conj_linear, cols_linear = esc_linear["estrategia"], esc_linear["conjunto"], esc_linear["cols"]
-        # --- Validação Interna: Árvore e Rede ---
-        mae_arv = {
-            n: mean_absolute_error(y_alvo, prever_recursivo(c().fit(X_int, y_int), h_int, cov_int_fut))
-            for n, c in CANDIDATOS_ARVORE.items()
-        }
-        arvore = min(mae_arv, key=mae_arv.get)
 
+        # --- Validação Interna: Árvore ---
+        log(f"[2/5] Validação interna — árvores (origem {ORIGEM_INTERNA.date()})", 1)
+        mae_arv = {}
+        for n, c in CANDIDATOS_ARVORE.items():
+            t0 = time.perf_counter()
+            mae_arv[n] = mean_absolute_error(y_alvo, prever_recursivo(c().fit(X_int, y_int), h_int, cov_int_fut))
+            log(f"{n:<22} MAE={mae_arv[n]:>10,.1f}  ({time.perf_counter() - t0:.0f}s)", 2)
+        arvore = min(mae_arv, key=mae_arv.get)
+        log(f"Árvore vencedora: {arvore}", 2)
+
+        # --- Validação Interna: Rede ---
+        log("[3/5] Validação interna — redes neurais", 1)
         rede, erros_rede, _ = escolher_rede(treino, cov, s, candidatos_rede)
         mae_rede_vencedor = erros_rede[rede]
 
@@ -612,25 +677,34 @@ def main():
             "mae_int_rede": mae_rede_vencedor,
             **{f"mae_int_{n}": v for n, v in mae_arv.items()},
         })
-        print(
-            f"{s}: linear={tipo_linear} (a={alpha_linear}) | árvore={arvore} | rede={rede}\n"
-            f"   MAE int: linear={round(mae_linear,1)} | rede={round(mae_rede_vencedor, 1)} | "
-            f"árvores={ {n: round(v, 1) for n, v in mae_arv.items()} }"
+        log(
+            f"Resumo {s}: linear={tipo_linear} (a={alpha_linear}) | árvore={arvore} | rede={rede}", 1
+        )
+        log(
+            f"MAE int: linear={mae_linear:,.1f} | rede={mae_rede_vencedor:,.1f} | "
+            f"árvores={ {n: round(v, 1) for n, v in mae_arv.items()} }",
+            1,
         )
 
         # --- Ajuste definitivo em todo o treino ---
+        log(f"[4/5] Ajuste final dos vencedores em todo o treino (até {ORIGEM.date()})", 1)
         X, y = montar_treino(treino, cov_fin, s)
-        
+
+        t0 = time.perf_counter()
         clf_linear = ajustar_linear(
             tipo_linear, alpha_linear, X, y, cols=cols_linear,
             estrategia=est_linear, df_y_hist=treino, cov_hist=cov_fin, serie=s
         )
-        modelos = {
-            "linear": clf_linear,
-            "boosting": CANDIDATOS_ARVORE[arvore]().fit(X, y),
-            "rede": candidatos_rede[rede]().fit(X, y),
-        }
-        
+        log(f"linear   ({tipo_linear}, {est_linear}) ajustado ({time.perf_counter() - t0:.0f}s)", 2)
+        t0 = time.perf_counter()
+        modelo_arvore = CANDIDATOS_ARVORE[arvore]().fit(X, y)
+        log(f"boosting ({arvore}) ajustado ({time.perf_counter() - t0:.0f}s)", 2)
+        t0 = time.perf_counter()
+        modelo_rede = candidatos_rede[rede]().fit(X, y)
+        log(f"rede     ({rede}, 150 épocas) ajustada ({time.perf_counter() - t0:.0f}s)", 2)
+        modelos = {"linear": clf_linear, "boosting": modelo_arvore, "rede": modelo_rede}
+
+        log(f"[5/5] Salvando modelos (.pkl) e prevendo os {len(cov_val)} dias de validação", 1)
         pacote_linear = {
             "modelo": clf_linear,
             "estrategia": est_linear,
@@ -661,7 +735,10 @@ def main():
                 {"date": d.strftime("%Y-%m-%d"), "series": s, "modelo": nome, "yhat": v}
                 for d, v in zip(cov_val["date"], yhat)
             ]
+        log(f"Série {s} concluída em {(time.perf_counter() - t_serie) / 60:.1f} min", 1)
 
+    log("=" * 70)
+    log("Gravando previsões e métricas (acrescentando às linhas da Task 1)")
     novos = pd.DataFrame(linhas)
     (RAIZ / "saidas").mkdir(exist_ok=True)
     pd.DataFrame(escolhas).to_csv(RAIZ / "saidas" / "escolhas_task2.csv", index=False)
@@ -688,7 +765,7 @@ def main():
         prev.to_csv(pasta / "previsoes_validacao.csv", index=False)
         met.to_csv(pasta / "metricas.csv", index=False)
     print(met.round(3).to_string(index=False))
-    print("\nConcluído: metricas.csv, previsoes_validacao.csv (raiz e saidas/), saidas/escolhas_task2.csv")
+    log("Concluído: metricas.csv, previsoes_validacao.csv (raiz e saidas/), saidas/escolhas_task2.csv")
 
 if __name__ == "__main__":
     main()
