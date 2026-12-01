@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Task 2 — linear (OLS/Lasso/Ridge), árvore (boosting) e rede (MLP/RNN/LSTM), recursivos, a partir de dados/.
+"""Task 2 — linear (OLS/Lasso/Ridge), árvore (boosting) e rede (MLP/RNN/LSTM), a partir de dados/.
 
 Roda depois de `run.py` (Task 1), que grava as linhas de baselines e SARIMA em
 metricas.csv / previsoes_validacao.csv. Este script acrescenta `linear`, `boosting`
 e `rede` sem tocar nas linhas da Task 1 e copia as duas tabelas para saidas/.
 
 Mesma lógica de analise_task2.ipynb:
-  - features: lags 1, 7, 14, 28 do próprio y; dia da semana; snap_CA; dummies de
-    event_name_1/2 e event_type_1/2; os três preços semanais padronizados com
-    média/desvio do treino (na validação interna, do treino interno);
-  - estratégia recursiva: a previsão de t+1 volta como lag; o y da validação nunca entra;
-  - hiperparâmetros: modelo linear (OLS, Lasso ou Ridge, com lags padronizados no treino) e alpha, escolha entre RandomForest / GradientBoosting /
-    HistGradientBoosting e grade de redes neurais (MLP / RNN / LSTM) por MAE numa
-    validação interna com origem 2016-02-28 (prevê 2016-02-29..2016-03-27, dentro
-    do treino). Os 28 dias de validação só publicam.
+  - features: lags 1, 7, 14, 28 do próprio y; médias dos últimos 7 e 28 dias; dia da
+    semana; snap_CA; dummies de event_name_1/2 e event_type_1/2; os três preços semanais
+    padronizados com média/desvio do treino (na validação interna, do treino até a origem);
+  - linear: estratégia direta (28 modelos, um por horizonte) ou recursiva, conjunto de
+    colunas (best subset de lags, de lags + médias, ou conjunto completo) e OLS / Lasso /
+    Ridge com alpha, tudo escolhido por série pelo MAE médio em três origens internas
+    (2016-01-03, 2016-01-31 e 2016-02-28);
+  - árvore: RandomForest / GradientBoosting / HistGradientBoosting com hiperparâmetros
+    fixos, escolha por MAE na origem interna 2016-02-28 (prevê 2016-02-29..2016-03-27);
+  - rede: grade MLP / RNN / LSTM escolhida pelo MAE médio nas mesmas três origens internas;
+  - boosting e rede são recursivos: a previsão de t+1 volta como lag. O y da validação
+    nunca entra; os 28 dias de validação só publicam.
 """
 import os
 

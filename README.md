@@ -3,14 +3,14 @@
 FGV EMAp · Séries Temporais 2026/2. Séries diárias da loja M5 `CA_1`: `store_total`, `FOODS`, `HOBBIES`.
 
 - Task 1: diagnóstico, baselines e ARIMA/SARIMA. Enunciado: [`docs/enunciado-task1.md`](docs/enunciado-task1.md)
-- Task 2: features de `covariaveis.csv`, `linear` (OLS, Lasso ou Ridge, escolhido por série; lags padronizados), `boosting` e `rede` (MLP/RNN/LSTM em PyTorch), previsão recursiva. Enunciado: [`docs/enunciado-task2.md`](docs/enunciado-task2.md)
+- Task 2: features de `covariaveis.csv`, `linear` (estratégia direta ou recursiva, colunas e OLS, Lasso ou Ridge escolhidos por série; lags e médias de lags padronizados), `boosting` e `rede` (MLP/RNN/LSTM em PyTorch), estes dois com previsão recursiva. Enunciado: [`docs/enunciado-task2.md`](docs/enunciado-task2.md)
 
 ## Como reproduzir
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 python -m pip install -r requirements.txt
-python run.py && python run_task2.py                       # ~2 min: Task 1 (baselines, SARIMA) + Task 2 (linear, boosting, rede)
+python run.py && python run_task2.py                       # ~40 min: Task 1 (baselines, SARIMA) + Task 2 (linear, boosting, rede)
 python checks/check_task2.py --submission . --ate rede     # confere os critérios
 ```
 
@@ -22,11 +22,11 @@ tabelas, sem tocar nas linhas da Task 1. Rodar só `run.py` deixa `metricas.csv`
 
 ## Fonte da análise
 
-[`analise_task2.ipynb`](analise_task2.ipynb) documenta a Task 2: colunas usadas, estratégia recursiva, escolha de
-hiperparâmetros na validação interna (dentro do treino: três origens, 2016-01-03, 2016-01-31 e 2016-02-28, para o `linear`; origem 2016-02-28 para `boosting` e `rede`),
+[`analise_task2.ipynb`](analise_task2.ipynb) documenta a Task 2: colunas usadas, estratégia (direta ou recursiva), escolha de
+hiperparâmetros na validação interna (dentro do treino: três origens, 2016-01-03, 2016-01-31 e 2016-02-28, para o `linear` e a `rede`; origem 2016-02-28 para o `boosting`),
 visualizações e a comparação de cada classe com o naive sazonal e o SARIMA. Nas células do `linear`, o notebook
 importa as funções de [`run_task2.py`](run_task2.py) (features, padronização, escolha e ajuste do linear, previsão
-recursiva) em vez de reimplementá-las, e só **confere** as previsões e métricas contra `previsoes_validacao.csv` e
+direta e recursiva) em vez de reimplementá-las, e só **confere** as previsões e métricas contra `previsoes_validacao.csv` e
 `metricas.csv`, que quem grava é o `run_task2.py`. Rode `python run.py && python run_task2.py` antes do notebook.
 
 [`analise_task1.ipynb`](analise_task1.ipynb) é o documento principal da Task 1: diagnóstico (série, tendência,
@@ -45,7 +45,7 @@ e a comparação com os baselines. Execute-o a partir da raiz, depois de rodar `
 | `figuras/diagnostico_<serie>.png` | série + média móvel, ACF e PACF no treino |
 | `figuras/acf_pacf_diferenciada_<serie>.png` | ACF/PACF após a diferenciação escolhida (diff sazonal(7); d=0 nas três séries) |
 | `figuras/previsoes_validacao.png` | previsões vs. real na validação |
-| `saidas/escolhas_task2.csv` | `run_task2.py`: modelo linear (OLS/Lasso/Ridge) e alpha, árvore e rede escolhidos por série, com MAE da validação interna |
+| `saidas/escolhas_task2.csv` | `run_task2.py`: estratégia, colunas, modelo linear (OLS/Lasso/Ridge) e alpha, árvore e rede escolhidos por série, com MAE da validação interna |
 | `modelo_<serie>.pkl`, `modelo_arvore_<serie>.pkl`, `modelo_rede_<serie>.pkl` | `run_task2.py`: modelos linear, boosting e rede ajustados até 2016-03-27 |
 
 ## Estrutura
