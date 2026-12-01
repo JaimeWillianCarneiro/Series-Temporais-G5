@@ -21,7 +21,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 
 import sys
-from itertools import product
+from itertools import product, combinations
 from pathlib import Path
 
 import joblib
@@ -36,9 +36,11 @@ from sklearn.metrics import mean_absolute_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
-
+from sklearn.dummy import DummyRegressor
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from ts_utils import RAIZ, SERIES, calcular_metricas, carregar_dados  # noqa: E402
+
+
 
 ORIGEM = pd.Timestamp("2016-03-27")
 ORIGENS_INTERNAS = [
@@ -68,6 +70,10 @@ GRID_LR = [0.001, 0.005]
 GRID_WEIGHT_DECAY = [0, 1e-4]
 DROPOUT_RATE = 0.2
 
+MEDIAS_LAGS = [7, 28]
+COLS_LAGS = [f"lag_{l}" for l in LAGS]
+COLS_MEDIAS = [f"media_lag_{w}" for w in MEDIAS_LAGS]
+COLS_LAGS_MEDIAS = COLS_LAGS + COLS_MEDIAS
 
 def set_seeds(seed=42):
     np.random.seed(seed)
@@ -311,14 +317,15 @@ def escolher_rede(treino, cov, serie, candidatos_rede, origens=ORIGENS_INTERNAS,
     return vencedor, erros_medios, erros_detalhe
 
 
-def montar_linear(estimador):
-    """Padroniza só os lag_* (média/desvio do treino do próprio ajuste) e aplica o estimador.
-
-    Dummies ficam em 0/1 e os preços já vêm padronizados com o treino; assim a
-    penalidade de Lasso/Ridge pesa igual em todas as colunas.
-    """
+def montar_linear(estimador, cols_num=None):
+    """Padroniza colunas numéricas contínuas (lags e médias de lags) no treino do ajuste."""
+    if cols_num is None:
+        cols_num = COLS_LAGS_MEDIAS
+    cols_pad = [c for c in cols_num if c in COLS_LAGS_MEDIAS]
+    if not cols_pad:
+        return Pipeline([("reg", estimador)])
     pre = ColumnTransformer(
-        [("lags", StandardScaler(), [f"lag_{l}" for l in LAGS])],
+        [("num", StandardScaler(), cols_pad)],
         remainder="passthrough",
         verbose_feature_names_out=False,
     )
@@ -342,18 +349,19 @@ def padronizar_precos(cov, ate):
         cov[f"preco_{s}_padronizada"] = (cov[f"preco_{s}"] - m) / d
     return cov, stats
 
-
-def montar_treino(df_y, cov, serie):
-    """Lags reais de y (só no ajuste) + covariáveis do dia."""
+def montar_treino(df_y, cov, serie, h=1):
+    """Lags reais de y (lags >= h) + médias móveis de lags até a origem + covariáveis do dia."""
     d = df_y[["date", serie]].sort_values("date").copy()
     for lag in LAGS:
-        d[f"lag_{lag}"] = d[serie].shift(lag)
+        if lag >= h:
+            d[f"lag_{lag}"] = d[serie].shift(lag)
+    for w in MEDIAS_LAGS:
+        d[f"media_lag_{w}"] = d[serie].shift(h).rolling(w).mean()
     d = d.dropna().merge(cov, on="date", how="inner")
     return d.drop(columns=COLS_NAO_FEATURE, errors="ignore"), d[serie]
 
-
 def prever_recursivo(modelo, y_hist, cov_fut, X_hist=None):
-    """A previsão de t+1 entra como lag nas seguintes; só o histórico do treino é real."""
+    """Previsão recursiva de 1 passo à frente (suporta lags e médias móveis de lags)."""
     feats = list(modelo.feature_names_in_)
     base = cov_fut.reset_index(drop=True).reindex(columns=feats, fill_value=0).astype(float)
     ys = list(map(float, y_hist))
@@ -370,7 +378,11 @@ def prever_recursivo(modelo, y_hist, cov_fut, X_hist=None):
     for i in range(len(base)):
         linha = base.iloc[[i]].copy()
         for lag in LAGS:
-            linha[f"lag_{lag}"] = ys[-lag]
+            if f"lag_{lag}" in feats:
+                linha[f"lag_{lag}"] = ys[-lag]
+        for w in MEDIAS_LAGS:
+            if f"media_lag_{w}" in feats:
+                linha[f"media_lag_{w}"] = np.mean(ys[-w:])
 
         if is_seq_torch:
             janela_np = np.vstack([hist_tail, linha[feats].to_numpy(dtype=float)])
@@ -385,6 +397,24 @@ def prever_recursivo(modelo, y_hist, cov_fut, X_hist=None):
     return np.array(preds)
 
 
+def prever_direto(modelos_por_h, y_hist, cov_fut):
+    """Previsão direta: usa o modelo específico de cada horizonte h (1..28) sem realimentar erros."""
+    ys = list(map(float, y_hist))
+    cov_reset = cov_fut.reset_index(drop=True)
+    preds = []
+    for idx, modelo in enumerate(modelos_por_h):
+        h = idx + 1
+        feats = list(modelo.feature_names_in_)
+        linha = cov_reset.iloc[[idx]].reindex(columns=feats, fill_value=0).astype(float).copy()
+        for lag in LAGS:
+            if lag >= h and f"lag_{lag}" in feats:
+                linha[f"lag_{lag}"] = ys[h - 1 - lag]
+        for w in MEDIAS_LAGS:
+            if f"media_lag_{w}" in feats:
+                linha[f"media_lag_{w}"] = np.mean(ys[-w:])
+        preds.append(float(modelo.predict(linha[feats])[0]))
+    return np.array(preds)
+
 def _estimador_linear(tipo, alpha):
     if tipo == "OLS":
         return LinearRegression()
@@ -395,33 +425,135 @@ def _estimador_linear(tipo, alpha):
     raise ValueError(tipo)
 
 
-def ajustar_linear(tipo, alpha, X, y):
-    """Modelo linear definitivo (pipeline com lags padronizados) do tipo e alpha escolhidos."""
-    return montar_linear(_estimador_linear(tipo, alpha)).fit(X, y)
+def ajustar_linear(tipo, alpha, X, y, cols=None, estrategia="recursiva", df_y_hist=None, cov_hist=None, serie=None):
+    """Ajusta o modelo linear vencedor (recursivo = 1 pipeline; direto = lista de 28 modelos)."""
+    if estrategia == "recursiva":
+        cols_uso = list(cols) if cols is not None else list(X.columns)
+        return montar_linear(_estimador_linear(tipo, alpha), cols_uso).fit(X[cols_uso], y)
+
+    modelos_h = []
+    for h in range(1, 29):
+        Xh, yh = montar_treino(df_y_hist, cov_hist, serie, h=h)
+        cols_h = [c for c in cols if c in Xh.columns] if cols is not None else list(Xh.columns)
+        if not cols_h:
+            m_h = DummyRegressor(strategy="mean").fit(np.zeros((len(yh), 1)), yh)
+            m_h.feature_names_in_ = np.array([], dtype=object)
+        else:
+            m_h = montar_linear(_estimador_linear(tipo, alpha), cols_h).fit(Xh[cols_h], yh)
+        modelos_h.append(m_h)
+    return modelos_h
 
 
-def escolher_linear(X_int, y_int, h_int, y_alvo, cov_int_fut):
-    """Valida OLS, Lasso e Ridge (grades ALPHAS_*) na validação interna recursiva.
+def prever_direto(modelos_por_h, y_hist, cov_fut):
+    """Previsão direta: usa o modelo específico de cada horizonte h (1..28) sem realimentar erros."""
+    ys = list(map(float, y_hist))
+    cov_reset = cov_fut.reset_index(drop=True)
+    preds = []
+    for idx, modelo in enumerate(modelos_por_h):
+        h = idx + 1
+        feats = list(modelo.feature_names_in_)
+        if not feats:
+            preds.append(float(modelo.predict(np.zeros((1, 1)))[0]))
+            continue
+        linha = cov_reset.iloc[[idx]].reindex(columns=feats, fill_value=0).astype(float).copy()
+        for lag in LAGS:
+            if lag >= h and f"lag_{lag}" in feats:
+                linha[f"lag_{lag}"] = ys[h - 1 - lag]
+        for w in MEDIAS_LAGS:
+            if f"media_lag_{w}" in feats:
+                linha[f"media_lag_{w}"] = np.mean(ys[-w:])
+        preds.append(float(modelo.predict(linha[feats])[0]))
+    return np.array(preds)
 
-    Devolve (tipo, alpha, mae do vencedor, grades de MAE por alpha de Lasso e de Ridge, MAE do OLS).
+def prever_linear(pacote_ou_modelo, y_hist, cov_fut):
+    """Wrapper único para prever tanto estratégia recursiva quanto direta."""
+    if isinstance(pacote_ou_modelo, dict):
+        if pacote_ou_modelo.get("estrategia") == "direta":
+            return prever_direto(pacote_ou_modelo["modelo"], y_hist, cov_fut)
+        return prever_recursivo(pacote_ou_modelo["modelo"], y_hist, cov_fut)
+    if isinstance(pacote_ou_modelo, list):
+        return prever_direto(pacote_ou_modelo, y_hist, cov_fut)
+    return prever_recursivo(pacote_ou_modelo, y_hist, cov_fut)
+def escolher_linear(treino, cov, serie, origens=ORIGENS_INTERNAS):
+    """Compara no treino (3 origens internas):
+    1) Estratégia recursiva vs. direta (começando pelo OLS);
+    2) Conjuntos de colunas: so_lags (best subset), lags_medias (best subset) e completo (OLS, Lasso, Ridge).
     """
-    def mae_de(tipo, alpha):
-        modelo = ajustar_linear(tipo, alpha, X_int, y_int)
-        return mean_absolute_error(y_alvo, prever_recursivo(modelo, h_int, cov_int_fut))
+    folds = []
+    for o in origens:
+        cov_o, _ = padronizar_precos(cov, o)
+        hist = treino[treino["date"] <= o].sort_values("date")
+        alvo = treino[(treino["date"] > o) & (treino["date"] <= o + pd.Timedelta(days=28))].sort_values("date")
+        fut = cov_o[cov_o["date"].isin(alvo["date"])].sort_values("date")
+        X_rec, y_rec = montar_treino(hist, cov_o, serie, h=1)
+        folds.append((hist, cov_o, X_rec, y_rec, hist[serie].to_numpy(), alvo[serie].to_numpy(), fut))
 
-    mae_ols = mae_de("OLS", None)
-    erros_lasso = {a: mae_de("Lasso", a) for a in ALPHAS_LASSO}
-    erros_ridge = {a: mae_de("Ridge", a) for a in ALPHAS_RIDGE}
-    alpha_lasso = min(erros_lasso, key=erros_lasso.get)
-    alpha_ridge = min(erros_ridge, key=erros_ridge.get)
-    candidatos = {
-        "OLS": (mae_ols, None),
-        "Lasso": (erros_lasso[alpha_lasso], alpha_lasso),
-        "Ridge": (erros_ridge[alpha_ridge], alpha_ridge),
+    # 1. Comparação Direta vs. Recursiva (OLS no conjunto completo)
+    maes_rec_ols, maes_dir_ols = [], []
+    for hist, cov_o, X_rec, y_rec, h_vals, y_alvo, fut in folds:
+        m_rec = ajustar_linear("OLS", None, X_rec, y_rec, estrategia="recursiva")
+        maes_rec_ols.append(mean_absolute_error(y_alvo, prever_recursivo(m_rec, h_vals, fut)))
+
+        m_dir = ajustar_linear("OLS", None, None, None, estrategia="direta", df_y_hist=hist, cov_hist=cov_o, serie=serie)
+        maes_dir_ols.append(mean_absolute_error(y_alvo, prever_direto(m_dir, h_vals, fut)))
+
+    mae_ols_rec = float(np.mean(maes_rec_ols))
+    mae_ols_dir = float(np.mean(maes_dir_ols))
+    estrategia_vencedora = "direta" if mae_ols_dir < mae_ols_rec else "recursiva"
+
+    def avaliar_candidato(tipo, alpha, cols, est=estrategia_vencedora):
+        maes = []
+        for hist, cov_o, X_rec, y_rec, h_vals, y_alvo, fut in folds:
+            m = ajustar_linear(
+                tipo, alpha, X_rec, y_rec, cols=cols, estrategia=est, df_y_hist=hist, cov_hist=cov_o, serie=serie
+            )
+            yhat = prever_direto(m, h_vals, fut) if est == "direta" else prever_recursivo(m, h_vals, fut)
+            maes.append(mean_absolute_error(y_alvo, yhat))
+        return float(np.mean(maes)), float(np.std(maes, ddof=1))
+
+    # 2. Best Subset nos conjuntos pequenos (so_lags e lags_medias)
+    subsets_lags = [list(c) for k in range(1, len(COLS_LAGS) + 1) for c in combinations(COLS_LAGS, k)]
+    best_so_lags = min(((*avaliar_candidato("OLS", None, sub), sub) for sub in subsets_lags), key=lambda x: x[0])
+
+    subsets_lm = [list(c) for k in range(1, len(COLS_LAGS_MEDIAS) + 1) for c in combinations(COLS_LAGS_MEDIAS, k)]
+    best_lags_medias = min(((*avaliar_candidato("OLS", None, sub), sub) for sub in subsets_lm), key=lambda x: x[0])
+
+    # 3. Conjunto completo: OLS vs. Lasso vs. Ridge
+    cols_full = list(folds[0][2].columns)
+    mae_full_ols, std_full_ols = avaliar_candidato("OLS", None, cols_full)
+    erros_lasso = {a: avaliar_candidato("Lasso", a, cols_full) for a in ALPHAS_LASSO}
+    erros_ridge = {a: avaliar_candidato("Ridge", a, cols_full) for a in ALPHAS_RIDGE}
+
+    best_a_lasso = min(erros_lasso, key=lambda a: erros_lasso[a][0])
+    best_a_ridge = min(erros_ridge, key=lambda a: erros_ridge[a][0])
+
+    opcoes = [
+        ("OLS", None, "so_lags", best_so_lags[2], best_so_lags[0], best_so_lags[1]),
+        ("OLS", None, "lags_medias", best_lags_medias[2], best_lags_medias[0], best_lags_medias[1]),
+        ("OLS", None, "completo", cols_full, mae_full_ols, std_full_ols),
+        ("Lasso", best_a_lasso, "completo", cols_full, *erros_lasso[best_a_lasso]),
+        ("Ridge", best_a_ridge, "completo", cols_full, *erros_ridge[best_a_ridge]),
+    ]
+    tipo, alpha, conj_vencedor, cols_vencedoras, mae_vencedor, desvio_vencedor = min(opcoes, key=lambda x: x[4])
+
+    return {
+        "estrategia": estrategia_vencedora,
+        "mae_ols_recursiva": mae_ols_rec,
+        "mae_ols_direta": mae_ols_dir,
+        "conjunto": conj_vencedor,
+        "cols": cols_vencedoras,
+        "tipo": tipo,
+        "alpha": alpha,
+        "mae": mae_vencedor,
+        "desvio": desvio_vencedor,
+        "mae_so_lags": best_so_lags[0],
+        "cols_so_lags": best_so_lags[2],
+        "mae_lags_medias": best_lags_medias[0],
+        "cols_lags_medias": best_lags_medias[2],
+        "mae_ols": mae_full_ols,
+        "erros_lasso": {a: v[0] for a, v in erros_lasso.items()},
+        "erros_ridge": {a: v[0] for a, v in erros_ridge.items()},
     }
-    tipo = min(candidatos, key=lambda k: candidatos[k][0])
-    mae, alpha = candidatos[tipo]
-    return tipo, alpha, mae, erros_lasso, erros_ridge, mae_ols
 
 
 def main():
@@ -449,9 +581,10 @@ def main():
         y_alvo = alvo_int[s].to_numpy()
         h_int = hist_int[s].to_numpy()
 
-        # --- Validação Interna: OLS, Lasso e Ridge ---
-        tipo_linear, alpha_linear, mae_linear, *_ = escolher_linear(X_int, y_int, h_int, y_alvo, cov_int_fut)
-
+        # --- Validação Interna: Linear (direta vs recursiva, colunas, OLS/Lasso/Ridge) ---
+        esc_linear = escolher_linear(treino, cov, s)
+        tipo_linear, alpha_linear, mae_linear = esc_linear["tipo"], esc_linear["alpha"], esc_linear["mae"]
+        est_linear, conj_linear, cols_linear = esc_linear["estrategia"], esc_linear["conjunto"], esc_linear["cols"]
         # --- Validação Interna: Árvore e Rede ---
         mae_arv = {
             n: mean_absolute_error(y_alvo, prever_recursivo(c().fit(X_int, y_int), h_int, cov_int_fut))
@@ -464,9 +597,16 @@ def main():
 
         escolhas.append({
             "series": s,
+            "estrategia_linear": est_linear,
+            "mae_ols_recursiva": esc_linear["mae_ols_recursiva"],
+            "mae_ols_direta": esc_linear["mae_ols_direta"],
+            "conjunto_linear": conj_linear,
+            "n_cols_linear": len(cols_linear),
+            "cols_linear": ",".join(cols_linear),
             "tipo_linear": tipo_linear,
             "alpha_linear": alpha_linear,
             "mae_int_linear": mae_linear,
+            "desvio_int_linear": esc_linear["desvio"],
             "arvore": arvore,
             "rede": rede,
             "mae_int_rede": mae_rede_vencedor,
@@ -481,18 +621,28 @@ def main():
         # --- Ajuste definitivo em todo o treino ---
         X, y = montar_treino(treino, cov_fin, s)
         
-        clf_linear = ajustar_linear(tipo_linear, alpha_linear, X, y)
-
+        clf_linear = ajustar_linear(
+            tipo_linear, alpha_linear, X, y, cols=cols_linear,
+            estrategia=est_linear, df_y_hist=treino, cov_hist=cov_fin, serie=s
+        )
         modelos = {
             "linear": clf_linear,
             "boosting": CANDIDATOS_ARVORE[arvore]().fit(X, y),
             "rede": candidatos_rede[rede]().fit(X, y),
         }
         
-        joblib.dump(
-            {"modelo": modelos["linear"], "tipo_modelo": tipo_linear, "alpha": alpha_linear, "lags": LAGS, "stats_precos": stats},
-            RAIZ / f"modelo_{s}.pkl",
-        )
+        pacote_linear = {
+            "modelo": clf_linear,
+            "estrategia": est_linear,
+            "conjunto": conj_linear,
+            "cols": cols_linear,
+            "tipo_modelo": tipo_linear,
+            "alpha": alpha_linear,
+            "lags": LAGS,
+            "medias_lags": MEDIAS_LAGS,
+            "stats_precos": stats,
+        }
+        joblib.dump(pacote_linear, RAIZ / f"modelo_{s}.pkl")
         joblib.dump(
             {"modelo": modelos["boosting"], "nome": arvore, "lags": LAGS, "stats_precos": stats},
             RAIZ / f"modelo_arvore_{s}.pkl",
@@ -503,7 +653,10 @@ def main():
         )
         
         for nome, m in modelos.items():
-            yhat = prever_recursivo(m, treino[s].to_numpy(), cov_val)
+            if nome == "linear":
+                yhat = prever_linear(pacote_linear, treino[s].to_numpy(), cov_val)
+            else:
+                yhat = prever_recursivo(m, treino[s].to_numpy(), cov_val)
             linhas += [
                 {"date": d.strftime("%Y-%m-%d"), "series": s, "modelo": nome, "yhat": v}
                 for d, v in zip(cov_val["date"], yhat)
